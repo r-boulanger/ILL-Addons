@@ -1111,15 +1111,16 @@ if (typeof document !== "undefined") (function(){
         summary += "\nPDF saved: " + path;
       } else {
         const msg = lines[1] || "Unknown error", page = lines[2] || (doi ? "https://doi.org/" + doi : "");
-        const browserUrl = ((lines.find(l => l.startsWith("BROWSER\t")) || "").split("\t")[1]) || "";
+        const browserLine = (lines.find(l => l.startsWith("BROWSER\t")) || "").split("\t");
+        const browserUrl = browserLine[1] || "", browserKind = browserLine[2] || "pdf";   // pdf: the PDF's address; page: click through (EBSCO)
         track("fetch", { auto: how, outcome: browserUrl ? "needs browser" : "failed", host: hostOnly(browserUrl || page), seconds: secs,
                          confidence: res.confidence || "", detail: String(msg).slice(0, 160) });
         st.innerHTML = (skip ? '<div class="pct" style="margin-bottom:6px">The previous PDF was discarded and nothing was saved.</div>' : auto ? '<div class="pct" style="margin-bottom:6px">Tried automatically (citation confidence: ' + esc(res.confidence || "unknown") + ').</div>' : "") +
           '<span class="badge ' + (browserUrl ? "Medium" : "None") + '">' + (browserUrl ? "Needs the browser" : "Not fetched") + "</span> " + esc(msg) +
-          (browserUrl ? browserFetchHtml(browserUrl, tn) : "") +
+          (browserUrl ? browserFetchHtml(browserUrl, tn, browserKind) : "") +
           (page ? '<div style="margin-top:6px">' + (browserUrl ? "Or download manually: " : "Download manually: ") + link(page, "open the publisher page") + " and save it as " + esc(tn) + ".pdf.</div>" : "");
         btn.disabled = false;
-        if (browserUrl) wireBrowserFetch(res, browserUrl, tn, skip);
+        if (browserUrl) wireBrowserFetch(res, browserUrl, tn, skip, browserKind);
       }
       st.querySelectorAll("[data-copy]").forEach(x => x.onclick = async () => { try { await navigator.clipboard.writeText(x.dataset.copy); x.textContent = "Copied"; setTimeout(() => x.textContent = x.dataset.copy, 1400); } catch(e){} });
   }
@@ -1131,7 +1132,15 @@ if (typeof document !== "undefined") (function(){
      address in the PDF Preview tab (ILLiad's WebView2 browser, on Bowdoin's IP);
      staff download it there, and StrategyAgent.lua catches that one download
      and holds it for review here. The addon never clicks on the publisher's site. */
-  function browserFetchHtml(url, tn){
+  function browserFetchHtml(url, tn, kind){
+    const done = "<li>Come back here: the PDF shows up " + (cfg.review ? "for review as " + esc(tn) + ".pdf" : "saved as " + esc(tn) + ".pdf") + ".</li></ol>";
+    if (kind === "page") return '<div class="browserfetch" style="margin-top:10px">' +
+      '<button type="button" class="primary" id="pdf-browser">Open in PDF Preview</button> ' +
+      '<span class="pct">Opens the EBSCO record in the PDF Preview tab at the top of the request.</span>' +
+      '<ol class="pct" style="margin:8px 0 0 18px;padding:0">' +
+        "<li>Click the <strong>PDF Preview</strong> tab. If EBSCO asks you to sign in or shows a check, do what it asks.</li>" +
+        "<li>Click <strong>PDF Full Text</strong> (or <strong>Download PDF</strong>). As soon as the PDF opens, the addon keeps a copy: there's nothing else to click.</li>" +
+        done + '<div id="pdf-browser-status" class="pct" style="margin-top:6px"></div></div>';
     return '<div class="browserfetch" style="margin-top:10px">' +
       '<button type="button" class="primary" id="pdf-browser">Open in PDF Preview</button> ' +
       '<span class="pct">Opens the PDF in the PDF Preview tab at the top of the request.</span>' +
@@ -1143,14 +1152,14 @@ if (typeof document !== "undefined") (function(){
   }
   let browserPoll = null;
   function stopBrowserPoll(){ if (browserPoll){ clearInterval(browserPoll); browserPoll = null; } }
-  function wireBrowserFetch(res, url, tn, skip){
+  function wireBrowserFetch(res, url, tn, skip, kind){
     const b = $("pdf-browser"); if (!b) return;
     b.onclick = async () => {
       const out = $("pdf-browser-status");
-      const r = String(await bridgeCall("OpenInPreview", url, tn).catch(e => "ERR\n" + e.message) || "");
+      const r = String(await bridgeCall("OpenInPreview", url, tn, kind || "pdf").catch(e => "ERR\n" + e.message) || "");
       if (!r.startsWith("OK")){ out.textContent = "Couldn't open it: " + r.replace(/^ERR\s*/, ""); return; }
       b.disabled = true;
-      out.innerHTML = '<span class="spin"></span>Opened in the PDF Preview tab. Waiting for the download…';
+      out.innerHTML = '<span class="spin"></span>Opened in the PDF Preview tab. Waiting for the PDF…';
       stopBrowserPoll();
       const started = Date.now();
       browserPoll = setInterval(async () => {
@@ -1509,9 +1518,43 @@ if (typeof document !== "undefined") (function(){
     location.href = a.href;
   }, true);
 
+  /* A PDF staff downloaded themselves on another website (in this tab or the PDF
+     Preview tab): StrategyAgent.lua saved it under the TN, and it is shown here for
+     review when the page loads. Returns true when there was one. */
+  async function showCaughtDownload(res){
+    if (!hasBridge() || !$("pdf-status")) return false;
+    const tn = String(request.TransactionNumber || "").trim();
+    let r = "";
+    try { r = String(await bridgeCall("TakeCaughtDownload") || ""); } catch(e){ return false; }
+    const [kind, ...rest] = r.split("\n");
+    if (kind === "NONE" || !kind) return false;
+    const st = $("pdf-status"), fb = $("fetch-pdf");
+    if (kind === "WAIT"){
+      if (fb) fb.disabled = true;
+      st.innerHTML = '<span class="spin"></span>' + esc(rest[0] || "saving the PDF you downloaded") + "…";
+      setTimeout(() => { st.innerHTML = ""; showCaughtDownload(res); }, 1500);
+      return true;
+    }
+    if (kind === "ERR"){
+      st.innerHTML = '<span class="badge None">Not saved</span> ' + esc(rest.join(" "));
+      if (fb) fb.disabled = false;
+      return false;
+    }
+    const [path, bytes, source] = rest;
+    const f = { path, checks: esc((Number(bytes) / 1048576).toFixed(1) + " MB from " + source), warn: false, doiBad: false,
+                tn, doi: (res.best && res.best.doi) || findDOI(request) || "", route: "download", skip: "", source };
+    track("browser", { outcome: "captured", route: "download", host: hostOnly(source) });
+    if (fb) fb.disabled = true;
+    if (kind === "PENDING"){ showReview(res, false, f); return true; }
+    st.innerHTML = '<span class="badge High">Saved</span> ' + esc(path) + '<div class="pct" style="margin-top:6px">' + f.checks + "</div>";
+    track("saved", { route: "download", host: hostOnly(source), detail: "saved without review" });
+    return true;
+  }
+
   async function maybeAutoFetch(res){
     const b = res.best || {};
     const tn = String(request.TransactionNumber || "").trim();
+    if (await showCaughtDownload(res)) return;          // a PDF you downloaded yourself comes first
     const held = tn && heldReview(tn);
     if (held && held.path && $("pdf-status")){
       const fb = $("fetch-pdf"); if (fb) fb.disabled = true;

@@ -23,6 +23,7 @@ settings.AutoRun          = GetSetting("AutoRun")
 settings.EResourceUsername = GetSetting("EResourceUsername") or "Lending"
 settings.CopyTNOnOpen     = GetSetting("CopyTNOnOpen")
 settings.CitationBox      = GetSetting("CitationBox")
+settings.CatchDownloads   = GetSetting("CatchDownloads")
 -- EBSCOhost API (EIT): profile + password. Values still reading ENTER_...
 -- (the placeholders in Config.xml) count as blank, which turns the EBSCO route off.
 local function EbscoSetting(name)
@@ -419,6 +420,7 @@ function CitationBoxNeeded()
   local ok, need = pcall(function()
     if citationText == "" then return false end
     if not boxState.hooked then RefreshBoxScript() end       -- WebView2 may only now be ready
+    if HookMainDownloads ~= nil then pcall(HookMainDownloads) end   -- catch PDF downloads once the tab is ready
     if OnChecker(agentForm.Browser.Address) then return false end
     local r = agentForm.Browser:EvaluateScript("(function(){return !!((document.documentElement||document.body) && !document.getElementById('illcheck-cite-host'));})()")
     if r == nil or not r.Success then return false end
@@ -496,6 +498,7 @@ local function Setup()
     end)
     if not okH then Log("citation box page handler skipped: " .. ErrorText(errH)) end
     RefreshBoxScript()                                   -- may be too early; CitationBoxNeeded retries
+    pcall(HookMainDownloads)
   end
 
   Step("show form")
@@ -679,6 +682,16 @@ function IsBotCheck(resp, length)
   return (status == "Accepted" or status == "202") and (tonumber(length) or 0) < 1000
 end
 local BOT_CHECK = "BOTCHECK"
+
+-- EBSCO (EBSCOhost, EBSCO Discovery, research.ebsco.com) shows full text in its own
+-- viewer behind a "PDF Full Text" click, so a background download can't get it.
+-- Fetch PDF offers the PDF Preview tab instead: staff click PDF Full Text there,
+-- and the addon keeps the PDF as soon as the viewer loads it.
+function IsEbscoHost(url)
+  local host = string.lower(string.match(tostring(url or ""), "^https?://([^/:?#]+)") or "")
+  return host == "ebsco.com" or host == "ebscohost.com"
+      or string.sub(host, -10) == ".ebsco.com" or string.sub(host, -14) == ".ebscohost.com"
+end
 
 -- Download a URL; returns the MemoryStream if it is a real PDF, else nil + reason
 local function DownloadPdf(url, cookies, referer)
@@ -1024,6 +1037,8 @@ end
 function FetchPdf(tn, doi, oaUrl, skip, title, author, almaText)
   local landing = ""
   local botUrl = nil      -- first PDF address that only a real browser can open
+  local ebscoPage = nil   -- an EBSCO page whose PDF opens in EBSCO's own viewer (staff click PDF Full Text)
+  local ebscoPdf = nil    -- an EBSCO PDF address the background download couldn't use
   local ok, result = pcall(function()
     tn = tostring(tn or ""); doi = tostring(doi or ""); oaUrl = tostring(oaUrl or "")
     if SafeFileStem(tn) == "" then return "ERR\nThis request has no transaction number to name the file.\n" end
@@ -1102,6 +1117,10 @@ function FetchPdf(tn, doi, oaUrl, skip, title, author, almaText)
             if inner ~= nil then nextUrl = UrlDecode(inner) end
           end
           if nextUrl == nil or hop == 3 then
+            if IsEbscoHost(pageUrl) then
+              ebscoPage = ebscoPage or link          -- the Bowdoin link: it opens a fresh EBSCO session
+              return nil, "EBSCO shows the PDF in its own viewer (needs a click on PDF Full Text)"
+            end
             return nil, why or (HostOf(pageUrl) .. " doesn't list a PDF on its page")
           end
           url = tostring(Uri(Uri(pageUrl), nextUrl).AbsoluteUri)
@@ -1144,6 +1163,7 @@ function FetchPdf(tn, doi, oaUrl, skip, title, author, almaText)
       if okE and pdfUrl ~= nil then
         local ms, size, finalUrl = attempt(pdfUrl, nil)
         if ms ~= nil then return saved(ms, size, finalUrl, " (EBSCO)", "ebsco", rec.title, rec.doi or "") end
+        ebscoPdf = ebscoPdf or pdfUrl                -- the PDF Preview tab can open it instead
         table.insert(reasons, "EBSCO: " .. tostring(size))
       elseif okE then
         table.insert(reasons, "EBSCO: " .. tostring(rec))
@@ -1207,6 +1227,7 @@ function FetchPdf(tn, doi, oaUrl, skip, title, author, almaText)
           end
         end
         if #cands == 0 and lastError == nil and not blocked then
+          if IsEbscoHost(pageUrl) then ebscoPage = ebscoPage or pageUrl end
           lastError = HostOf(pageUrl) .. " doesn't list a PDF address on its article page, so it needs a manual download.\n" .. pageUrl
         end
       end
@@ -1218,22 +1239,35 @@ function FetchPdf(tn, doi, oaUrl, skip, title, author, almaText)
     end
     return "ERR\nNo automatic download worked" .. (#reasons > 0 and (" (" .. table.concat(reasons, "; ") .. ")") or "") .. ".\n" .. landing
   end)
+  -- When only a real browser can get the PDF, the reply ends with
+  --   BROWSER<TAB><address><TAB>pdf    the address is the PDF itself (bot check)
+  --   BROWSER<TAB><address><TAB>page   a page where staff click through to the PDF (EBSCO)
+  -- and the page offers "Open in PDF Preview".
+  local function browserReply()
+    if botUrl ~= nil then
+      return "ERR\n" .. HostOf(botUrl) .. " only serves PDFs to a regular web browser, so the background download was blocked by its bot check." ..
+             "\n" .. landing .. "\nBROWSER\t" .. botUrl .. "\tpdf"
+    end
+    if ebscoPage ~= nil then
+      return "ERR\nEBSCO shows this PDF in its own viewer, so a background download can't get it. Open it in the PDF Preview tab and click PDF Full Text there." ..
+             "\n" .. landing .. "\nBROWSER\t" .. ebscoPage .. "\tpage"
+    end
+    if ebscoPdf ~= nil then
+      return "ERR\nEBSCO found the PDF, but it only opens in a regular web browser. Open it in the PDF Preview tab." ..
+             "\n" .. landing .. "\nBROWSER\t" .. ebscoPdf .. "\tpdf"
+    end
+    return nil
+  end
   if ok then
     CleanReviewFolder()
     if ReviewOn() and string.sub(tostring(result), 1, 3) == "OK\n" then result = "PENDING\n" .. string.sub(result, 4) end
-    if botUrl ~= nil and string.sub(tostring(result), 1, 4) == "ERR\n" then
-      -- the publisher only serves the PDF to a real browser: the page offers the PDF Preview tab
-      result = "ERR\n" .. HostOf(botUrl) .. " only serves PDFs to a regular web browser, so the background download was blocked by its bot check." ..
-               "\n" .. landing .. "\nBROWSER\t" .. botUrl
-    end
+    if string.sub(tostring(result), 1, 4) == "ERR\n" then result = browserReply() or result end
     return result
   end
   local msg = ErrorText(result)
   Log("Fetch PDF failed: " .. msg)
-  if botUrl ~= nil then
-    return "ERR\n" .. HostOf(botUrl) .. " only serves PDFs to a regular web browser, so the background download was blocked by its bot check." ..
-           "\n" .. landing .. "\nBROWSER\t" .. botUrl
-  end
+  local br = browserReply()
+  if br ~= nil then return br end
   return "ERR\nThe download failed: " .. string.gsub(msg, "[\r\n]+", " ") .. "\n" .. landing
 end
 
@@ -1253,7 +1287,7 @@ end
 --   2. If that copy isn't available, the next download staff start in the tab
 --      (the viewer's download button) is caught instead (DownloadStarting).
 -- One PDF per click of Open in PDF Preview, for 15 minutes.
-local capture = { armed = false, hooked = false, tn = "", started = 0, op = nil, path = nil, source = "", host = "", task = nil }
+local capture = { armed = false, hooked = false, tn = "", started = 0, op = nil, path = nil, source = "", host = "", task = nil, expected = nil, note = nil }
 local CapturePath            -- defined below; used by the download catcher too
 
 local function PreviewCore()
@@ -1281,9 +1315,36 @@ local function FileIsPdf(path)
   return ok and yes == true
 end
 
+-- A complete PDF ends with "%%EOF" (37 37 69 79 70), possibly followed by a little
+-- whitespace. A copy cut off part-way (the browser's PDF viewer can stop the first
+-- response and load the rest in pieces) doesn't, and ILLiad can't send it.
+-- Only the last 2 KB are checked: a "linearized" PDF also has an %%EOF near the start.
+function PdfIsComplete(path)
+  local ok, yes = pcall(function()
+    local File = luanet.import_type("System.IO.File")
+    local fs = File.OpenRead(path)
+    local len = tonumber(fs.Length) or 0
+    local start = len - 2048
+    if start < 0 then start = 0 end
+    fs.Position = start
+    local tail = {}
+    for i = 1, len - start do
+      local b = tonumber(fs:ReadByte())
+      if b == nil or b < 0 then break end
+      tail[#tail + 1] = b
+    end
+    fs:Close()
+    for n = #tail, 5, -1 do
+      if tail[n-4] == 37 and tail[n-3] == 37 and tail[n-2] == 69 and tail[n-1] == 79 and tail[n] == 70 then return true end
+    end
+    return false
+  end)
+  return ok and yes == true
+end
+
 function OnPreviewDownload(args)
   local ok, err = pcall(function()
-    if not capture.armed then return end            -- only the download staff start after "Open in PDF Preview"
+    if not capture.armed then CatchAnyDownload(args, "PDF Preview tab"); return end   -- not from Open in PDF Preview: the general catch
     capture.armed = false
     capture.task = nil                               -- a download replaces a pending copy
     local path = CapturePath()
@@ -1298,7 +1359,7 @@ function OnPreviewDownload(args)
 end
 
 -- Where a capture is written: the review folder (review on) or <TN>.pdf in PdfSaveFolder
-CapturePath = function()
+CapturePath = function(tnOverride)
   local Directory = luanet.import_type("System.IO.Directory")
   local Path = luanet.import_type("System.IO.Path")
   local DateTime = luanet.import_type("System.DateTime")
@@ -1306,9 +1367,9 @@ CapturePath = function()
     Directory.CreateDirectory(ReviewFolder())
     reviewCounter = reviewCounter + 1
     local stamp = string.format("%.0f", tonumber(DateTime.UtcNow.Ticks) or 0) .. "-" .. reviewCounter
-    return tostring(Path.Combine(ReviewFolder(), SafeFileStem(capture.tn) .. "-" .. stamp .. ".pdf"))
+    return tostring(Path.Combine(ReviewFolder(), SafeFileStem(tnOverride or capture.tn) .. "-" .. stamp .. ".pdf"))
   end
-  return FinalPdfPath(capture.tn)
+  return FinalPdfPath(tnOverride or capture.tn)
 end
 
 -- 1. The tab received a response: keep it if it is the PDF (same site as the address opened)
@@ -1325,6 +1386,14 @@ function OnPreviewResponse(args)
     local ctype = ""
     pcall(function() ctype = string.lower(tostring(args.Response.Headers:GetHeader("Content-Type") or "")) end)
     if not string.find(ctype, "pdf", 1, true) then return end
+    -- the size the site announced (only comparable when the response isn't compressed)
+    capture.expected = nil
+    pcall(function()
+      local enc = string.lower(tostring(args.Response.Headers:GetHeader("Content-Encoding") or ""))
+      if enc == "" or enc == "identity" or enc == "nil" then
+        capture.expected = tonumber(tostring(args.Response.Headers:GetHeader("Content-Length") or ""))
+      end
+    end)
     capture.task = args.Response:GetContentAsync()
     capture.source = HostOf(uri)
     Log("PDF Preview: keeping the PDF the tab received from " .. capture.source)
@@ -1347,7 +1416,7 @@ end
 
 -- Bridge: open a PDF address in the PDF Preview tab and catch the next download.
 -- Returns "OK" or "ERR\nmessage".
-function OpenInPreview(url, tn)
+function OpenInPreview(url, tn, kind)
   local ok, result = pcall(function()
     url = tostring(url or ""); tn = tostring(tn or "")
     if not string.match(url, "^https?://[%w%-%.]+") then return "ERR\nThat isn't a web address." end
@@ -1355,6 +1424,10 @@ function OpenInPreview(url, tn)
     if pdfPreview.browser == nil then return "ERR\nThe PDF Preview tab isn't available on this request (it needs ILLiad's WebView2 browser)." end
     capture.armed = true; capture.tn = tn; capture.started = os.time()
     capture.op = nil; capture.path = nil; capture.source = HostOf(url); capture.host = HostOf(url); capture.task = nil
+    -- A page staff click through (EBSCO, or a Bowdoin access link that leads there) can
+    -- load its PDF from another site (e.g. content.ebscohost.com): accept a PDF from
+    -- any site then. A direct PDF address (bot check) is only accepted from its own site.
+    if tostring(kind or "") == "page" or IsEbscoHost(url) then capture.host = "" end
     pdfPreview.browser:Navigate(url)
     HookPreviewDownloads()                          -- may not be ready yet; PreviewCaptureStatus retries
     return "OK"
@@ -1382,16 +1455,18 @@ function PreviewCaptureStatus()
         local okC, errC = pcall(function() stream:CopyTo(fs) end)
         pcall(function() fs:Close() end)
         pcall(function() stream:Close() end)
-        if okC and FileIsPdf(path) then
+        local size = 0
+        pcall(function() size = tonumber(luanet.import_type("System.IO.FileInfo")(path).Length) or 0 end)
+        local sizeOk = capture.expected == nil or capture.expected <= 0 or size == capture.expected
+        if okC and FileIsPdf(path) and PdfIsComplete(path) and sizeOk then
           capture.armed = false
-          local size = 0
-          pcall(function() size = tonumber(luanet.import_type("System.IO.FileInfo")(path).Length) or 0 end)
           if size >= 1000 then
             return (ReviewOn() and "PENDING" or "OK") .. "\n" .. path .. "\n" .. tostring(size) .. "\n" .. capture.source .. " (PDF Preview tab)\n\n\nbrowser"
           end
         end
         pcall(function() File.Delete(path) end)
-        if not okC then Log("PDF Preview copy failed: " .. ErrorText(errC)) end
+        if not okC then Log("PDF Preview copy failed: " .. ErrorText(errC))
+        else Log("PDF Preview copy was incomplete (" .. tostring(size) .. " of " .. tostring(capture.expected or "?") .. " bytes); waiting for the download button") end
       end
       -- no usable copy: keep waiting for the viewer's download button instead
       return "WAIT\nthe PDF is open; click the viewer's download button to save it"
@@ -1402,7 +1477,7 @@ function PreviewCaptureStatus()
         capture.armed = false
         return "ERR\nNo download within 15 minutes, so the addon stopped waiting. Click Open in PDF Preview to try again."
       end
-      return "WAIT\nwaiting for you to download the PDF in the PDF Preview tab"
+      return "WAIT\nwaiting for the PDF to open in the PDF Preview tab"
     end
     local state = tostring(capture.op.State)
     if string.find(state, "Interrupted", 1, true) then
@@ -1413,6 +1488,10 @@ function PreviewCaptureStatus()
     if not string.find(state, "Completed", 1, true) then return "WAIT\ndownloading" end
     local path = capture.path
     capture.op = nil
+    if FileIsPdf(path) and not PdfIsComplete(path) then
+      pcall(function() luanet.import_type("System.IO.File").Delete(path) end)
+      return "ERR\nThe PDF downloaded in the PDF Preview tab was incomplete, so it was removed. Click Open in PDF Preview to try again."
+    end
     if not FileIsPdf(path) then
       pcall(function() luanet.import_type("System.IO.File").Delete(path) end)
       return "ERR\nThe file downloaded in the PDF Preview tab isn't a PDF, so it was removed."
@@ -1420,6 +1499,85 @@ function PreviewCaptureStatus()
     local size = 0
     pcall(function() size = tonumber(luanet.import_type("System.IO.FileInfo")(path).Length) or 0 end)
     return (ReviewOn() and "PENDING" or "OK") .. "\n" .. path .. "\n" .. tostring(size) .. "\n" .. capture.source .. " (PDF Preview tab)\n\n\nbrowser"
+  end)
+  if ok then return result end
+  return "ERR\n" .. string.gsub(ErrorText(result), "[\r\n]+", " ")
+end
+
+-- ---------- Any PDF download staff start (eResource requests) ----------
+-- On eResource requests, a PDF downloaded in the Citation Check tab (any website
+-- opened from the checker) or in the PDF Preview tab is saved under the TN:
+-- to the review folder when review is on, otherwise as <TN>.pdf in PdfSaveFolder.
+-- Going back to the Citation Check page shows it for review (TakeCaughtDownload).
+-- Only PDFs: other downloads (Word files, spreadsheets...) are left alone.
+-- Turn off with the CatchDownloads setting.
+local caught = { list = {}, mainHooked = false }
+
+local function CatchOn()
+  return (settings.CatchDownloads == nil or SettingIsTrue(settings.CatchDownloads)) and DetectMode() == "eresource"
+end
+
+function CatchAnyDownload(args, where)
+  local ok, err = pcall(function()
+    if not CatchOn() then return end
+    local op = args.DownloadOperation
+    local mime, name, uri = "", "", ""
+    pcall(function() mime = string.lower(tostring(op.MimeType or "")) end)
+    pcall(function() name = string.lower(tostring(args.ResultFilePath or "")) end)
+    pcall(function() uri = tostring(op.Uri or "") end)
+    local isPdf = string.find(mime, "pdf", 1, true) ~= nil or string.match(name, "%.pdf$") ~= nil
+      or string.match(string.lower(uri), "%.pdf$") ~= nil or string.match(string.lower(uri), "%.pdf[?#]") ~= nil
+    if not isPdf then return end
+    local tn = Field("TransactionNumber")
+    if SafeFileStem(tn) == "" then return end
+    local path = CapturePath(tn)
+    args.ResultFilePath = path
+    pcall(function() args.Handled = true end)       -- no Edge download bubble
+    table.insert(caught.list, { path = path, op = op, source = (uri ~= "" and HostOf(uri) or where), where = where })
+    Log("Download caught in the " .. where .. ": " .. path)
+  end)
+  if not ok then Log("download catch: " .. ErrorText(err)) end
+end
+
+-- Hooks the Citation Check tab's downloads (once its browser is ready)
+function HookMainDownloads()
+  if caught.mainHooked then return true end
+  local core = nil
+  pcall(function() core = agentForm.Browser.WebBrowser.CoreWebView2 end)
+  if core == nil then return false end
+  local ok = pcall(function()
+    core.DownloadStarting:Add(function(sender, args) CatchAnyDownload(args, "Citation Check tab") end)
+  end)
+  caught.mainHooked = ok
+  return ok
+end
+
+-- Bridge: called by verify.html when it loads. The most recent caught download:
+--   "NONE" | "WAIT\nwhat is happening" | "PENDING/OK\npath\nbytes\nsource\n\n\ndownload" | "ERR\nmessage"
+function TakeCaughtDownload()
+  local ok, result = pcall(function()
+    HookMainDownloads(); HookPreviewDownloads()
+    for i = #caught.list, 1, -1 do
+      local c = caught.list[i]
+      local state = ""
+      pcall(function() state = tostring(c.op.State) end)
+      if string.find(state, "InProgress", 1, true) then return "WAIT\nsaving the PDF you downloaded" end
+      table.remove(caught.list, i)
+      if string.find(state, "Interrupted", 1, true) then
+        return "ERR\nThe PDF you downloaded didn't finish, so it wasn't saved."
+      end
+      if string.find(state, "Completed", 1, true) then
+        if not FileIsPdf(c.path) or not PdfIsComplete(c.path) then
+          pcall(function() luanet.import_type("System.IO.File").Delete(c.path) end)
+          return "ERR\nThe file you downloaded isn't a complete PDF, so it wasn't saved."
+        end
+        local size = 0
+        pcall(function() size = tonumber(luanet.import_type("System.IO.FileInfo")(c.path).Length) or 0 end)
+        return (ReviewOn() and "PENDING" or "OK") .. "\n" .. c.path .. "\n" .. tostring(size) .. "\n" ..
+               c.source .. " (your download)\n\n\ndownload"
+      end
+    end
+    return "NONE"
   end)
   if ok then return result end
   return "ERR\n" .. string.gsub(ErrorText(result), "[\r\n]+", " ")
