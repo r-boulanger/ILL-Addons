@@ -53,8 +53,8 @@
 		<Setting name="CitationBox" value="true" type="boolean">
 			<Description>If true, links on the Citation Check page open in the same tab, and any website you open there shows a citation box in the corner (title, authors, journal, volume, pages, DOI, TN; click a value to copy it). The box never appears on the Citation Check page itself.</Description>
 		</Setting>
-		<Setting name="CatchDownloads" value="true" type="boolean">
-			<Description>If true, on eResource (Lending) requests any PDF you download in the Citation Check tab or the PDF Preview tab is saved under the TN (held for review, or saved as TN.pdf when ReviewPdfBeforeSave is off) and shown on the Citation Check page when you go back. Other kinds of downloads are left alone.</Description>
+		<Setting name="CatchDownloads" value="false" type="boolean">
+			<Description>Off by default. If true, on eResource (Lending) requests any PDF you download in the Citation Check tab or the PDF Preview tab is saved under the TN (held for review, or saved as TN.pdf when ReviewPdfBeforeSave is off) and shown on the Citation Check page when you go back. Other kinds of downloads are left alone.</Description>
 		</Setting>
 		<Setting name="EResourceUsername" value="Lending" type="string">
 			<Description>Requests with this username open the eResource page. All other requests open the Borrowing page.</Description>

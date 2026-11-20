@@ -356,6 +356,47 @@ local function JsString(s)
   return "\"" .. s .. "\""
 end
 
+-- ---------- Browser event connections ----------
+-- The addon connects Lua functions to events of ILLiad's WebView2 browsers
+-- (downloads, responses, messages). A connection left in place when ILLiad closes
+-- the request form can fire into an addon that is already shut down, which shows
+-- an error and can break the other addons. So every connection goes through
+-- AddHook, is removed as soon as it isn't needed (RemoveHooks), and all of them
+-- are removed when the form's browsers are destroyed.
+local hooks = {}
+local closing = false
+
+function AddHook(evt, fn, group)
+  if closing then return false end
+  local okH, h = pcall(function() return evt:Add(fn) end)
+  if not okH then Log("could not connect to a browser event: " .. ErrorText(h)); return false end
+  table.insert(hooks, { evt = evt, h = h, group = group })
+  return true
+end
+
+function RemoveHooks(group)
+  for i = #hooks, 1, -1 do
+    local k = hooks[i]
+    if group == nil or k.group == group then
+      pcall(function() k.evt:Remove(k.h) end)
+      table.remove(hooks, i)
+    end
+  end
+end
+
+function HasHooks(group)
+  for _, k in ipairs(hooks) do if k.group == group then return true end end
+  return false
+end
+
+-- Called when ILLiad destroys the request form's browser: disconnect everything
+function OnFormClosing()
+  if closing then return end
+  closing = true
+  pcall(function() RemoveHooks(nil) end)
+  pcall(function() agentForm.Browser:StopPageWatcher() end)
+end
+
 -- ---------- Keeping the box on every page ----------
 -- Main route: WebView2 runs a registered script on every new page in this tab
 -- (AddScriptToExecuteOnDocumentCreated), so the box doesn't depend on ILLiad
@@ -392,8 +433,7 @@ function RefreshBoxScript()
     boxState.ids = {}
     table.insert(boxState.tasks, core:AddScriptToExecuteOnDocumentCreatedAsync(BoxBootstrap()))
     if not boxState.hooked then
-      core.WebMessageReceived:Add(function(sender, args) OnBoxMessage(args) end)
-      boxState.hooked = true
+      boxState.hooked = AddHook(core.WebMessageReceived, function(sender, args) OnBoxMessage(args) end, "box")
     end
   end)
   if not ok then Log("citation box script: " .. ErrorText(err)) end
@@ -499,6 +539,20 @@ local function Setup()
     if not okH then Log("citation box page handler skipped: " .. ErrorText(errH)) end
     RefreshBoxScript()                                   -- may be too early; CitationBoxNeeded retries
     pcall(HookMainDownloads)
+  end
+
+  -- When ILLiad closes the request form, disconnect every browser event first
+  Step("watch for the form closing")
+  for _, b in ipairs({ agentForm.Browser, pdfPreview.browser }) do
+    if b ~= nil then
+      pcall(function()
+        local control = b.WebBrowser
+        if control ~= nil then
+          pcall(function() control.HandleDestroyed:Add(function() OnFormClosing() end) end)
+          pcall(function() control.Disposed:Add(function() OnFormClosing() end) end)
+        end
+      end)
+    end
   end
 
   Step("show form")
@@ -1344,7 +1398,7 @@ end
 
 function OnPreviewDownload(args)
   local ok, err = pcall(function()
-    if not capture.armed then CatchAnyDownload(args, "PDF Preview tab"); return end   -- not from Open in PDF Preview: the general catch
+    if not capture.armed then return end            -- only the download that follows Open in PDF Preview
     capture.armed = false
     capture.task = nil                               -- a download replaces a pending copy
     local path = CapturePath()
@@ -1396,22 +1450,29 @@ function OnPreviewResponse(args)
     end)
     capture.task = args.Response:GetContentAsync()
     capture.source = HostOf(uri)
+    RemoveHooks("preview-resp")                      -- the noisy event: not needed any more
     Log("PDF Preview: keeping the PDF the tab received from " .. capture.source)
   end)
 end
 
+-- Connected only while a capture is waiting (after Open in PDF Preview); see EndCapture.
 local function HookPreviewDownloads()
-  if capture.hooked then return true end
+  if HasHooks("preview") then return true end
+  if not capture.armed and capture.op == nil and capture.task == nil then return false end
   local core = PreviewCore()
   if core == nil then return false end
-  local ok, err = pcall(function()
-    core.DownloadStarting:Add(function(sender, args) OnPreviewDownload(args) end)
-  end)
-  if ok then capture.hooked = true else Log("PDF Preview downloads not hooked: " .. ErrorText(err)) end
-  pcall(function()
-    core.WebResourceResponseReceived:Add(function(sender, args) OnPreviewResponse(args) end)
-  end)
-  return capture.hooked
+  local ok = AddHook(core.DownloadStarting, function(sender, args) OnPreviewDownload(args) end, "preview")
+  if ok and capture.task == nil then
+    AddHook(core.WebResourceResponseReceived, function(sender, args) OnPreviewResponse(args) end, "preview-resp")
+  end
+  return ok
+end
+
+-- The capture is over (PDF kept, failed, timed out or cancelled): disconnect
+local function EndCapture()
+  capture.armed = false
+  RemoveHooks("preview-resp")
+  RemoveHooks("preview")
 end
 
 -- Bridge: open a PDF address in the PDF Preview tab and catch the next download.
@@ -1422,6 +1483,7 @@ function OpenInPreview(url, tn, kind)
     if not string.match(url, "^https?://[%w%-%.]+") then return "ERR\nThat isn't a web address." end
     if SafeFileStem(tn) == "" then return "ERR\nThis request has no transaction number to name the file." end
     if pdfPreview.browser == nil then return "ERR\nThe PDF Preview tab isn't available on this request (it needs ILLiad's WebView2 browser)." end
+    EndCapture()                                     -- drop anything left from an earlier capture
     capture.armed = true; capture.tn = tn; capture.started = os.time()
     capture.op = nil; capture.path = nil; capture.source = HostOf(url); capture.host = HostOf(url); capture.task = nil
     -- A page staff click through (EBSCO, or a Bowdoin access link that leads there) can
@@ -1440,6 +1502,10 @@ end
 --   "WAIT\n<what is happening>"  |  "PENDING/OK\npath\nbytes\nsource\n\n\nbrowser"  |  "ERR\nmessage"
 function PreviewCaptureStatus()
   local ok, result = pcall(function()
+    if not capture.armed and capture.op == nil and capture.task == nil then
+      EndCapture()
+      return "ERR\nNothing is waiting for a download. Click Open in PDF Preview again."
+    end
     if not HookPreviewDownloads() then return "WAIT\nstarting the PDF Preview tab" end
     -- 1. the PDF the tab received
     if capture.task ~= nil and capture.op == nil then
@@ -1474,7 +1540,7 @@ function PreviewCaptureStatus()
     if capture.op == nil then
       if not capture.armed then return "ERR\nNothing is waiting for a download. Click Open in PDF Preview again." end
       if os.time() - capture.started > 900 then
-        capture.armed = false
+        EndCapture()
         return "ERR\nNo download within 15 minutes, so the addon stopped waiting. Click Open in PDF Preview to try again."
       end
       return "WAIT\nwaiting for the PDF to open in the PDF Preview tab"
@@ -1500,8 +1566,9 @@ function PreviewCaptureStatus()
     pcall(function() size = tonumber(luanet.import_type("System.IO.FileInfo")(path).Length) or 0 end)
     return (ReviewOn() and "PENDING" or "OK") .. "\n" .. path .. "\n" .. tostring(size) .. "\n" .. capture.source .. " (PDF Preview tab)\n\n\nbrowser"
   end)
-  if ok then return result end
-  return "ERR\n" .. string.gsub(ErrorText(result), "[\r\n]+", " ")
+  if not ok then result = "ERR\n" .. string.gsub(ErrorText(result), "[\r\n]+", " ") end
+  if string.sub(tostring(result), 1, 5) ~= "WAIT\n" and capture.op == nil and capture.task == nil and not capture.armed then EndCapture() end
+  return result
 end
 
 -- ---------- Any PDF download staff start (eResource requests) ----------
@@ -1514,7 +1581,8 @@ end
 local caught = { list = {}, mainHooked = false }
 
 local function CatchOn()
-  return (settings.CatchDownloads == nil or SettingIsTrue(settings.CatchDownloads)) and DetectMode() == "eresource"
+  -- off unless CatchDownloads is set to true
+  return SettingIsTrue(settings.CatchDownloads) and DetectMode() == "eresource"
 end
 
 function CatchAnyDownload(args, where)
@@ -1541,22 +1609,20 @@ end
 
 -- Hooks the Citation Check tab's downloads (once its browser is ready)
 function HookMainDownloads()
-  if caught.mainHooked then return true end
+  if caught.mainHooked or closing or not CatchOn() then return caught.mainHooked end
   local core = nil
   pcall(function() core = agentForm.Browser.WebBrowser.CoreWebView2 end)
   if core == nil then return false end
-  local ok = pcall(function()
-    core.DownloadStarting:Add(function(sender, args) CatchAnyDownload(args, "Citation Check tab") end)
-  end)
-  caught.mainHooked = ok
-  return ok
+  caught.mainHooked = AddHook(core.DownloadStarting, function(sender, args) CatchAnyDownload(args, "Citation Check tab") end, "main-downloads")
+  return caught.mainHooked
 end
 
 -- Bridge: called by verify.html when it loads. The most recent caught download:
 --   "NONE" | "WAIT\nwhat is happening" | "PENDING/OK\npath\nbytes\nsource\n\n\ndownload" | "ERR\nmessage"
 function TakeCaughtDownload()
   local ok, result = pcall(function()
-    HookMainDownloads(); HookPreviewDownloads()
+    if not CatchOn() then return "NONE" end
+    HookMainDownloads()
     for i = #caught.list, 1, -1 do
       local c = caught.list[i]
       local state = ""
@@ -1585,7 +1651,8 @@ end
 
 -- Bridge: stop waiting (Try again, or the card was replaced)
 function CancelPreviewCapture()
-  capture.armed = false
+  capture.op = nil; capture.task = nil
+  EndCapture()
   return "OK"
 end
 
