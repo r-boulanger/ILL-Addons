@@ -72,6 +72,9 @@
   .pdfpages canvas{display:block;margin:0 auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.45)}
   .pdfpage-label{color:#d9dde2;font-size:11px;margin:6px 0 14px}
   .pdfframe iframe{display:block;width:100%;height:62vh;min-height:420px;border:0;background:#525659}
+  button.addone{font-size:12px;padding:2px 8px}
+  .applybox{font-size:12px;color:var(--muted);margin-right:4px;white-space:nowrap}
+  .applybox input{vertical-align:-2px}
   .fp-check{margin:0 0 10px}
   .fp-row{display:flex;gap:8px;align-items:baseline;padding:2px 0;font-size:13px}
   .fp-row b{min-width:58px;font-weight:600}
@@ -134,7 +137,11 @@ const RULES = {
   purchaseIfPublishedWithinYears: 3,   // suggest buying books this new
   recentArticleYears: 2,               // articles this new: suggest the commercial supplier early
   urgentDays: 7,                       // "Not wanted after" within this many days = urgent
-  publicDomainBefore: 1930             // older items: suggest HathiTrust / Internet Archive
+  publicDomainBefore: 1930,            // older items: suggest HathiTrust / Internet Archive
+  consortium:      "CBB",                           // Colby-Bates-Bowdoin: request from Colby or Bates first
+  stateNetwork:    "MaineCat",                      // "" if you don't use one; books not in CBB
+  copyrightYears:  5,                  // CONTU "rule of five": articles published within this many years
+  copyrightLimit:  5                   // ...from one journal, per year, before royalties are due
 };
 
 /* =================================================================
@@ -589,6 +596,25 @@ function compareFields(r, res){
 /* =================================================================
    6. Build the strategy  — edit the wording or order freely
    ================================================================= */
+/* Which CBB library holds a print copy, from the library name Alma gives.
+   Edit the patterns if your Alma uses other library names. */
+function cbbSchool(library){
+  const n = String(library || "");
+  if (/colby|miller/i.test(n)) return "Colby";
+  if (/bates|ladd/i.test(n)) return "Bates";
+  return "Bowdoin";
+}
+// Bowdoin's and CBB partners' holdings for the item, from the Alma resolver answer
+function holdingsFrom(a){
+  const shelf = p => /^available|on shelf|in place/i.test(p.status || "") && !/unavail|not avail/i.test(p.status || "");
+  const print = (a.print || []).map(p => ({ ...p, school: cbbSchool(p.library) }));
+  const bow = print.filter(p => p.school === "Bowdoin"), partner = print.filter(p => p.school !== "Bowdoin");
+  return { online: (a.online || []).filter(o => o.available), digital: a.digital || [],
+           bowPrint: bow, bowShelf: bow.filter(shelf), partner, partnerShelf: partner.filter(shelf),
+           pageURL: a.pageURL || "" };
+}
+const where = list => list.map(p => [p.school !== "Bowdoin" ? p.school : "", p.library, p.location, p.call].filter(Boolean).join(", ")).filter(Boolean).slice(0, 3).join("; ");
+
 function buildStrategy(r, res, rows){
   const steps = [];   // each: { text, why }
   const q = res.q, b = res.best, conf = res.confidence;
@@ -615,6 +641,33 @@ function buildStrategy(r, res, rows){
     say("If still nothing, ask the patron for a screenshot or link to where they saw the item.", "");
   }
 
+  // Already at Bowdoin, or at Colby/Bates (CBB)? From the Alma check on the Borrowing page.
+  const H = res.holdings;
+  let owned = false;
+  if (H && !H.error && b && conf !== "Low" && conf !== "None"){
+    const yr = year ? " for " + year : "";
+    if (H.online.length){
+      owned = true;
+      say("Bowdoin already has this online (" + H.online.slice(0, 3).map(o => o.name).join("; ") + "): cancel the ILL request and send the patron the link.",
+          "Found by Bowdoin's Alma link resolver" + yr + ". Check the coverage before cancelling.");
+    } else if (H.digital.length){
+      owned = true;
+      say("Bowdoin has a digital copy (" + H.digital[0].name + "): cancel and send the patron the link.", "Found by Bowdoin's Alma link resolver.");
+    } else if (H.bowShelf.length){
+      owned = true;
+      say("Bowdoin owns this in print and it's on the shelf (" + where(H.bowShelf) + "): cancel the ILL request and point the patron to it, or page it for them.", "From Alma: " + (H.bowShelf[0].status || "available") + ".");
+    } else if (H.bowPrint.length){
+      say("Bowdoin owns this but its copy isn't on the shelf (" + (H.bowPrint[0].status || "status unknown") + "): borrow only if the patron can't wait, or place a hold or recall.", where(H.bowPrint));
+    }
+    if (!owned && H.partner.length && q.kind !== "article"){
+      const schools = [...new Set(H.partner.map(p => p.school))].join(" or ");
+      say("Request it from " + schools + " through " + RULES.consortium + " in Compass before using ILL.",
+          (H.partnerShelf.length ? "On the shelf: " + where(H.partnerShelf) : "Held: " + where(H.partner)) + ". " + RULES.consortium + " delivery is free and usually faster than ILL.");
+    }
+  }
+
+  if (owned) say("Only if Bowdoin's copy won't work for the patron, continue with the steps below.", "");
+
   // Free copy first
   if (res.oa && res.oa.url) say("Send the patron the free legal copy (" + (res.oa.version || res.oa.host || "open access") + ") and close the request if it meets their need.", res.oa.url);
 
@@ -625,6 +678,8 @@ function buildStrategy(r, res, rows){
 
   if (q.kind === "book"){
     const isbn = b && b.isbn && b.isbn[0], oclc = b && b.oclc && b.oclc[0];
+    if (RULES.stateNetwork && !owned)
+      say("Check " + RULES.stateNetwork + " next and request it there if a Maine library lends it.", "Maine libraries usually deliver faster and at no cost; go to " + RULES.primaryNetwork + " if " + RULES.stateNetwork + " has no lendable copy.");
     say("Search " + RULES.primaryNetwork + " by " + (oclc ? "OCLC # " + oclc : isbn ? "ISBN " + isbn : "title and author") + " and build the lending string from libraries showing holdings.",
         norm(r.AcceptAlternateEdition) === "yes" ? "Patron accepts any edition: use the work-level (all editions) results for a longer lending string." :
         b && b.editions > 1 ? "This work has " + b.editions + " editions and the patron hasn't said any edition is fine; confirm the edition." : "");
@@ -642,6 +697,9 @@ function buildStrategy(r, res, rows){
       if (RULES.fastNetwork) say("Send to " + RULES.fastNetwork + " first" + (issn ? " using ISSN " + issn : "") + (year ? " for " + year : "") + ".", urgent ? "Needed within " + daysLeft + " day(s)." : "Fast article delivery for journals held by partners.");
       say("Otherwise search " + RULES.primaryNetwork + (issn ? " by ISSN " + issn : " by journal title") + " and pick lenders whose holdings cover " + (b && b.volume ? "vol. " + b.volume + ", " : "") + (year || "the year") + ".",
           "Check holdings statements: many libraries have gaps or embargoes for recent years.");
+      if (RULES.copyrightYears && age !== null && age >= 0 && age < RULES.copyrightYears)
+        say("Copyright: this " + year + " article counts toward the \u201crule of " + RULES.copyrightLimit + "\u201d for " + ((b && b.container) || q.container || "this journal") + " this year.",
+            "ILL guidelines (CONTU) allow " + RULES.copyrightLimit + " articles a year from a journal's last " + RULES.copyrightYears + " years without fees. Check ILLiad's copyright tracking; past the limit, pay royalties (CCC)" + (RULES.articleSupplier ? " or buy it from " + RULES.articleSupplier : "") + ".");
       if (RULES.articleSupplier && (urgent || (age !== null && age <= RULES.recentArticleYears)))
         say("If no lender can supply quickly, buy from " + RULES.articleSupplier + (b && b.doi ? " using DOI " + b.doi : "") + ".", urgent ? "The request is urgent." : "Recent articles are often under embargo for lenders.");
       else if (RULES.articleSupplier) say("If lenders can't supply, fall back to " + RULES.articleSupplier + ".", "");
@@ -928,14 +986,21 @@ if (typeof document !== "undefined") (function(){
   }
   function compareCard(res, rows){
     if (!rows.length) return "";
+    const can = new Set(applyRows(res, rows));
     let h = '<div class="card"><h2>' + (res.confidence === "Low" ? "Request vs. closest match (unconfirmed)" : "Request vs. verified record") + '</h2><div class="tbl"><table><thead><tr><th>Field</th><th>Request</th><th>Verified</th><th>Confidence</th></tr></thead><tbody>';
-    const tag = { add:["add","Add to request"], none:["none","Not in record"] };
+    const tag = { add:["add","Missing from request"], none:["none","Not in record"] };
     for (const x of rows){
+      // a missing identifier the agent can write in gets its own one-click button
       const c = x.conf ? '<span class="badge ' + x.conf + '">' + x.conf + '</span> <span class="pct">' + Math.round(x.score * 100) + "%</span>"
-                       : '<span class="st ' + tag[x.status][0] + '">' + tag[x.status][1] + "</span>";
-      h += "<tr><td>" + esc(x.label) + "</td><td>" + esc(x.req) + "</td><td>" + esc(x.got) + '</td><td class="conf">' + c + "</td></tr>";
+              : x.status === "add" && can.has(x) && canAsk() ? '<button type="button" class="addone" data-i="' + rows.indexOf(x) + '">Add to request</button>'
+              : '<span class="st ' + tag[x.status][0] + '">' + tag[x.status][1] + "</span>";
+      const tick = can.has(x) ? '<label class="applybox"><input type="checkbox" class="apply" data-i="' + rows.indexOf(x) + '" checked> use</label> ' : "";
+      h += "<tr><td>" + esc(x.label) + "</td><td>" + esc(x.req) + "</td><td>" + tick + esc(x.got) + '</td><td class="conf">' + c + "</td></tr>";
     }
-    return h + "</tbody></table></div></div>";
+    h += "</tbody></table></div>";
+    if (can.size && canAsk()) h += '<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:10px;align-items:center"><button type="button" class="primary" id="apply-fixes">Apply ticked values to the request</button>' +
+                       '<span class="pct" id="apply-msg">Writes the verified values into this request\'s fields in ILLiad.</span></div>';
+    return h + "</div>";
   }
   /* Verified citation, part by part: one row per part of the citation with
      the patron's value, the verified value and that part's confidence. */
@@ -1507,6 +1572,8 @@ if (typeof document !== "undefined") (function(){
     if (hasBridge()) bridgeCall("SetCitation", text).catch(() => {});
   }
   function hasBridge(){ return !!(window.chrome && window.chrome.webview && window.chrome.webview.hostObjects) && !window.__illPreview; }
+  // Borrowing features that talk to ILLiad (Alma check, apply fixes); the sidebar preview fakes them
+  function canAsk(){ return hasBridge() || !!window.__illPreviewDemo; }
 
   // Inside ILLiad, links open in this tab (not a popup) so the citation box can follow
   document.addEventListener("click", e => {
@@ -1651,18 +1718,114 @@ if (typeof document !== "undefined") (function(){
     if (res.oa && res.oa.url) h += '<div class="card oa"><h2>Free copy found</h2>' + link(res.oa.url) + '<div class="ids">' + esc([res.oa.version, res.oa.host, res.oa.license].filter(Boolean).join(" · ")) + "</div></div>";
     else if (b && b.doi && !cfg.email) h += '<div class="card"><h2>Free copy</h2>No open-access link in OpenAlex. Add a ContactEmail in the addon settings to also check Unpaywall.</div>';
 
+    h += holdingsCardStart(res);
     h += compareCard(res, rows);
-
-    h += '<div class="card"><h2>Suggested strategy</h2><ol class="steps">' +
-         steps.map(s => "<li>" + esc(s.text) + (s.why ? "<small>" + (/^https?:/.test(s.why) ? link(s.why) : esc(s.why)) + "</small>" : "") + "</li>").join("") + "</ol></div>";
+    h += strategyCard(steps);
 
     h += '<div class="card"><h2>Search links</h2><div class="links">' + searchLinks(request, res).map(([t,u]) => link(u,t)).join("") + "</div></div>";
 
     h += othersCard(res);
     out.insertAdjacentHTML("beforeend", h);
     wireOthers(res, render);
+    wireApply(res, rows);
     sendCitation(res);
-    track("check", checkFields(res, null));
+    loadHoldings(res, rows).finally(() => track("check", checkFields(res, res.holdings && !res.holdings.error ? holdingsCount(res.holdings) : null)));
+  }
+  const holdingsCount = H => H.online.length + H.digital.length + H.bowPrint.length + H.partner.length;
+  function strategyCard(steps){
+    return '<div class="card" id="strategy-card"><h2>Suggested strategy</h2><ol class="steps">' +
+      steps.map(s => "<li>" + esc(s.text) + (s.why ? "<small>" + (/^https?:/.test(s.why) ? link(s.why) : esc(s.why)) + "</small>" : "") + "</li>").join("") + "</ol></div>";
+  }
+
+  /* ---------- Already at Bowdoin or CBB? (Borrowing) ----------
+     The same Alma link-resolver check as the eResource page: Bowdoin's online
+     access for this item, and print copies at Bowdoin, Colby or Bates. When it
+     answers, the suggested strategy is rebuilt around it. */
+  function compassLink(res){
+    const b = res.best || {}, q = res.q;
+    const words = [((b.title || q.title || "").split(/[:.]/)[0]), surname((b.authors || [])[0] || q.author)].filter(Boolean).join(" ");
+    return cfg.catalog.replace("{q}", encodeURIComponent(words));
+  }
+  function holdingsCardStart(res){
+    if (!res.best) return "";
+    return '<div class="card" id="holdings-card"><h2>Already at Bowdoin or CBB?</h2>' +
+      (canAsk() ? '<div class="progress"><span class="spin"></span>Checking Bowdoin\'s catalog (Alma)…</div>'
+                   : '<p class="modetag" style="margin:0">The automatic check runs inside ILLiad. ' + link(compassLink(res), "Search Compass (CBB)") + "</p>") + "</div>";
+  }
+  async function loadHoldings(res, rows){
+    const card = $("holdings-card");
+    if (!card || !canAsk() || !res.best) return;
+    let a;
+    try { a = await almaAccess(request, res, () => {}); }
+    catch(e){
+      res.holdings = { error: e.message };
+      card.innerHTML = '<h2>Already at Bowdoin or CBB?</h2><p class="modetag" style="margin:0">' + esc(e.message) + " " + link(compassLink(res), "Search Compass (CBB)") + "</p>";
+      return;
+    }
+    const H = res.holdings = holdingsFrom(a);
+    let badge, label;
+    if (H.online.length || H.digital.length){ badge = "High"; label = "Bowdoin has it online"; }
+    else if (H.bowShelf.length){ badge = "High"; label = "On the shelf at Bowdoin"; }
+    else if (H.bowPrint.length){ badge = "Medium"; label = "Bowdoin owns it, not on the shelf"; }
+    else if (H.partner.length){ badge = "Medium"; label = "At " + [...new Set(H.partner.map(p => p.school))].join(" and ") + " (CBB)"; }
+    else { badge = "None"; label = "Not held at Bowdoin"; }
+    let h = '<h2>Already at Bowdoin or CBB? <span class="modetag">from Alma</span></h2><span class="badge ' + badge + '">' + esc(label) + '</span><ul class="acc">';
+    for (const o of H.online) h += '<li><span class="mark">✓</span><span><strong>' + esc(o.name) + "</strong>" + (o.coverage ? " · " + esc(o.coverage) : "") + (o.url ? " · " + link(o.url, "Open") : "") + "</span></li>";
+    for (const d of H.digital) h += '<li><span class="mark">✓</span><span><strong>' + esc(d.name) + "</strong> · digital copy" + (d.url ? " · " + link(d.url, "Open") : "") + "</span></li>";
+    for (const p of H.bowPrint.concat(H.partner))
+      h += '<li><span class="mark">' + (H.bowShelf.includes(p) || H.partnerShelf.includes(p) ? "✓" : "▪") + "</span><span>" + esc(p.school) + " print: " +
+           esc([p.library, p.location, p.call, p.status].filter(Boolean).join(" · ") || "holding record") + "</span></li>";
+    if (!holdingsCount(H)) h += '<li class="off"><span class="mark">✗</span><span>Alma lists no online or print copy for this item.</span></li>';
+    h += "</ul>";
+    h += '<p class="modetag" style="margin:10px 0 0">' + link(compassLink(res), "Search Compass (CBB)") + (H.pageURL ? " · " + link(H.pageURL, "Open resolver page") : "") + "</p>";
+    card.innerHTML = h;
+    // rebuild the strategy and the summary around what was found
+    const steps = buildStrategy(request, res, rows);
+    const sc = $("strategy-card"); if (sc) sc.outerHTML = strategyCard(steps);
+    summary = summaryText(request, res, rows, steps) + "\nBowdoin/CBB holdings: " + label;
+  }
+
+  /* ---------- Apply fixes to the request (Borrowing) ----------
+     Tick the verified values to use and click Apply: StrategyAgent.lua writes
+     them into the request's fields (ApplyFields). Save the request afterwards. */
+  function applyValue(x){
+    if (!x.field || !x.got || /^Record:/.test(x.got)) return null;
+    if (x.field === "ISSN" || x.field === "ESPNumber") return x.got.split(/,\s*/)[0];
+    return x.got.replace(/\s+\(ed\.\)$/, "");
+  }
+  function applyRows(res, rows){
+    const trusted = res.confidence === "High" || res.confidence === "Medium";
+    return trusted ? rows.filter(x => (x.status === "fix" || x.status === "add") && applyValue(x) !== null) : [];
+  }
+  function wireApply(res, rows){
+    const btn = $("apply-fixes"); if (!btn) return;
+    document.querySelectorAll("button.addone").forEach(b => b.onclick = () => applyPicked([rows[+b.dataset.i]]));
+    btn.onclick = () => applyPicked([...document.querySelectorAll("input.apply:checked")].map(c => rows[+c.dataset.i]));
+    async function applyPicked(picked){
+      const msg = $("apply-msg");
+      if (!picked.length){ msg.textContent = "Tick at least one value to apply."; return; }
+      const text = picked.map(x => x.field + "\t" + applyValue(x)).join("\n");
+      btn.disabled = true;
+      let r = "";
+      try { r = String(await bridgeCall("ApplyFields", text) || ""); } catch(e){ r = "ERR\n" + e.message; }
+      btn.disabled = false;
+      const [kind, done = "", skipped = ""] = r.split("\n");
+      if (kind !== "OK"){ msg.textContent = "Couldn't change the request: " + r.replace(/^ERR\s*/, ""); return; }
+      const fields = done.split(",").filter(Boolean);
+      for (const x of picked) if (fields.includes(x.field)){
+        request[x.field] = applyValue(x);
+        const cb = document.querySelector('input.apply[data-i="' + rows.indexOf(x) + '"]');
+        if (cb){ cb.checked = false; cb.disabled = true; const cell = cb.closest("tr").querySelector("td.conf"); if (cell) cell.innerHTML = '<span class="badge High">Applied</span>'; }
+      }
+      msg.innerHTML = (fields.length ? "Applied to the request: " + esc(picked.filter(x => fields.includes(x.field)).map(x => x.label).join(", ")) + ". <strong>Save the request</strong> to keep the changes." : "Nothing was changed.") +
+                      (skipped ? '<br><span class="modetag">Skipped: ' + esc(skipped) + "</span>" : "");
+      if (fields.length){
+        for (const x of picked) if (fields.includes(x.field)) x.status = "applied";
+        try { renderFields(); } catch(e){}
+        const sc = $("strategy-card"); if (sc) sc.outerHTML = strategyCard(buildStrategy(request, res, rows));
+      }
+      if (fields.length){ summary += "\nApplied verified values: " + picked.filter(x => fields.includes(x.field)).map(x => x.label).join(", "); track("review", { outcome: "applied fixes", detail: fields.join(", ") }); }
+    }
   }
   function checkFields(res, almaCount){
     const b = res.best || {};

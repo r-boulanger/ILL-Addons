@@ -1855,6 +1855,48 @@ function TestEbsco()
   pcall(function() interfaceMngr:ShowMessage(table.concat(lines, "\r\n"), "EBSCO test") end)
 end
 
+-- ---------- Apply fixes to the request (Borrowing page) ----------
+-- verify.html sends the verified values staff ticked, one "Field<TAB>Value" per
+-- line, and they are written into the open request with SetFieldValue. Only the
+-- citation fields below can be changed, and a value longer than the field holds
+-- in ILLiad is skipped (not cut short). Staff save the request as usual afterwards.
+local APPLY_FIELDS = {
+  PhotoArticleTitle = 255, PhotoArticleAuthor = 100, PhotoJournalTitle = 255,
+  PhotoJournalVolume = 30, PhotoJournalIssue = 30, PhotoJournalYear = 30, PhotoJournalInclusivePages = 30,
+  LoanTitle = 255, LoanAuthor = 100, LoanPublisher = 40, LoanDate = 30, LoanEdition = 50,
+  ISSN = 20, ESPNumber = 32, DOI = 50
+}
+
+function ApplyFields(text)
+  local ok, result = pcall(function()
+    local applied, skipped = {}, {}
+    for line in string.gmatch(tostring(text or ""), "[^\r\n]+") do
+      local field, value = string.match(line, "^([%w]+)\t(.*)$")
+      if field ~= nil then
+        value = string.gsub(string.gsub(value, "^%s+", ""), "%s+$", "")
+        local max = APPLY_FIELDS[field]
+        if max == nil then
+          table.insert(skipped, field .. " (not a citation field)")
+        elseif value == "" then
+          table.insert(skipped, field .. " (empty)")
+        elseif string.len(value) > max then
+          table.insert(skipped, field .. " (longer than ILLiad's " .. max .. " characters)")
+        else
+          local okSet, errSet = pcall(SetFieldValue, "Transaction", field, value)
+          if okSet then table.insert(applied, field) else table.insert(skipped, field .. " (" .. ErrorText(errSet) .. ")") end
+        end
+      end
+    end
+    if #applied > 0 then
+      Log("applied verified values to " .. table.concat(applied, ", "))
+      citationText = CitationFromFields()            -- the citation box follows the corrected request
+    end
+    return "OK\n" .. table.concat(applied, ",") .. "\n" .. table.concat(skipped, "; ")
+  end)
+  if ok then return result end
+  return "ERR\n" .. string.gsub(ErrorText(result), "[\r\n]+", " ")
+end
+
 -- Builds verify.html#email=...&f_LoanTitle=... and opens it in the tab.
 -- Everything goes after "#", so it stays on this computer and is never
 -- sent to any web server.
